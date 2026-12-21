@@ -4,26 +4,32 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+PAIRS = [("own_recall_full", "own_recall_reduced"), ("own_precision_full", "own_precision_reduced"), ("recall_all_full", "recall_all_reduced")]
 
-def read_fold(folder, method):
-    path = Path(folder) / "decisions.csv"
-    d = pd.read_csv(path if path.exists() else str(path) + ".gz")
-    d = d[d.run_id.str.startswith(method + "|")]
-    esc = d.pivot_table(index="alert_id", columns="run_id", values="escalate", aggfunc="first")
-    return d, esc
+
+def ratio(a, b):
+    return a / b if b > 0 else np.nan
 
 
 def run_name(method, inp, order, seed):
     return f"{method}|{inp}|{order}|s{seed}"
 
 
-def one_fold(folder, args):
-    d, esc = read_fold(folder, args.method)
+def one_fold(folder, args, counts):
+    path = Path(folder) / "decisions.csv"
+    d = pd.read_csv(path if path.exists() else str(path) + ".gz")
+    d = d[d.run_id.str.startswith(args.method + "|")]
+    esc = d.pivot_table(index="alert_id", columns="run_id", values="escalate", aggfunc="first")
     ref = d[d.run_id == run_name(args.method, args.full, "stored", 0)].set_index("alert_id")
     esc = esc.reindex(ref.index)
-    y = ref.is_con.to_numpy().astype(bool)
-    out = {k: [] for k in ["own_recall_full", "own_recall_reduced", "own_precision_full", "own_precision_reduced",
-                           "recall_all_full", "recall_all_reduced", "lost", "never_seen", "gain", "seed"]}
+    labelled = "is_con" in ref
+    y = ref.is_con.to_numpy().astype(bool) if labelled else np.ones(len(ref), bool)
+    out = {}
+    pool = []
+
+    def add(key, value):
+        out.setdefault(key, []).append(value)
+
     for order in args.orders:
         for seed in range(args.seeds):
             name = run_name(args.method, args.full, order, seed)
@@ -34,7 +40,7 @@ def one_fold(folder, args):
             kept = f_esc & y
             if not kept.sum():
                 continue
-            runs = {k: [] for k in out if k not in ("own_recall_full", "own_precision_full", "recall_all_full", "seed")}
+            runs = {}
             for inp in args.reduced:
                 name_r = run_name(args.method, inp, order, seed)
                 if name_r not in esc:
@@ -42,27 +48,33 @@ def one_fold(folder, args):
                 r_in = esc[name_r].notna().to_numpy()
                 r_esc = esc[name_r].fillna(False).astype(bool).to_numpy()
                 lost = kept & ~r_esc
-                runs["own_recall_reduced"].append((r_esc & y).sum() / (r_in & y).sum())
-                runs["own_precision_reduced"].append((r_esc & y).sum() / max(r_esc.sum(), 1))
-                runs["recall_all_reduced"].append((r_esc & y).sum() / y.sum())
-                runs["lost"].append(lost.sum() / kept.sum())
-                runs["never_seen"].append((lost & ~r_in).sum() / kept.sum())
-                runs["gain"].append((~f_esc & r_esc & y).sum() / kept.sum())
-            if not runs["lost"]:
+                values = {"lost": lost.sum() / kept.sum(), "never_seen": (lost & ~r_in).sum() / kept.sum(),
+                          "gain": (~f_esc & r_esc & y).sum() / kept.sum()}
+                if labelled:
+                    values["own_recall_reduced"] = ratio((r_esc & y).sum(), (r_in & y).sum())
+                    values["own_precision_reduced"] = ratio((r_esc & y).sum(), r_esc.sum())
+                    values["recall_all_reduced"] = ratio((r_esc & y).sum(), y.sum())
+                for k, v in values.items():
+                    runs.setdefault(k, []).append(v)
+                if counts is not None:
+                    pool.append(pd.DataFrame({"count": counts.reindex(ref.index).to_numpy()[kept], "lost": lost[kept], "never": (lost & ~r_in)[kept]}))
+            if not runs:
                 continue
             for k, v in runs.items():
-                out[k].append(np.mean(v))
-            out["own_recall_full"].append(kept.sum() / (f_in & y).sum())
-            out["own_precision_full"].append(kept.sum() / max(f_esc.sum(), 1))
-            out["recall_all_full"].append(kept.sum() / y.sum())
+                add(k, np.nanmean(v) if not np.all(np.isnan(v)) else np.nan)
+            if labelled:
+                add("own_recall_full", ratio(kept.sum(), (f_in & y).sum()))
+                add("own_precision_full", ratio(kept.sum(), f_esc.sum()))
+                add("recall_all_full", ratio(kept.sum(), y.sum()))
         for p, q in permutations(range(args.seeds), 2):
             a, b = run_name(args.method, args.full, order, p), run_name(args.method, args.full, order, q)
             if a in esc and b in esc:
                 x = esc[a].fillna(False).astype(bool).to_numpy() & y
                 z = esc[b].fillna(False).astype(bool).to_numpy()
                 if x.sum():
-                    out["seed"].append((x & ~z).sum() / x.sum())
-    return {k: np.mean(v) for k, v in out.items() if v}
+                    add("seed", (x & ~z).sum() / x.sum())
+    row = {k: np.nanmean(v) if not np.all(np.isnan(v)) else np.nan for k, v in out.items()}
+    return row, pool
 
 
 def main():
@@ -73,15 +85,41 @@ def main():
     ap.add_argument("--reduced", nargs="+", default=["snpp", "noaa20"])
     ap.add_argument("--orders", nargs="+", default=["stored", "shuffled"])
     ap.add_argument("--seeds", type=int, default=5)
+    ap.add_argument("--alerts")
+    ap.add_argument("--count-col", default="viirs_count")
     ap.add_argument("--out")
     args = ap.parse_args()
-    rows = [one_fold(f, args) for f in args.folders]
-    table = pd.DataFrame(rows).mean() * 100
-    table["seen_flipped"] = table["lost"] - table["never_seen"]
-    table = table.round(1)
-    print(table.to_string())
+    counts = None
+    if args.alerts:
+        t = pd.read_csv(args.alerts, usecols=["alert_id", args.count_col]).drop_duplicates("alert_id")
+        counts = t.set_index("alert_id")[args.count_col]
+    rows, pool = [], []
+    for f in args.folders:
+        row, p = one_fold(f, args, counts)
+        rows.append(row)
+        pool += p
+    table = pd.DataFrame(rows)
+    result = {}
+    for a, b in PAIRS:
+        if a in table and b in table:
+            keep = table[a].notna() & table[b].notna()
+            result[a], result[b] = table.loc[keep, a].mean(), table.loc[keep, b].mean()
+    for k in ("lost", "never_seen", "gain", "seed"):
+        result[k] = table[k].mean()
+    result = pd.Series(result) * 100
+    result["seen_flipped"] = result["lost"] - result["never_seen"]
+    result = result.round(1)
+    print(result.to_string())
     if args.out:
-        table.to_csv(args.out, header=["percent"])
+        result.to_csv(args.out, header=["percent"])
+    if pool:
+        f = pd.concat(pool, ignore_index=True)
+        f["detections"] = pd.cut(f["count"], [0, 1, 2, 4, 1e9], labels=["1", "2", "3-4", "5+"])
+        g = f.groupby("detections", observed=True)
+        t = pd.DataFrame({"share of escalations %": g.size() / len(f) * 100, "lost %": g.lost.mean() * 100,
+                          "of lost, never seen %": f[f.lost].groupby("detections", observed=True).never.mean() * 100}).round(1)
+        print()
+        print(t.to_string())
 
 
 main()
