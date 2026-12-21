@@ -17,11 +17,9 @@ One folder per split (for example a spatial-block fold), each holding `decisions
 
 Options: `--method`, `--full` (name of the full input), `--reduced` (one or more reduced inputs), `--orders`, `--seeds`, `--alerts` and `--count-col` (alert table, for the breakdown by number of detections), `--out`.
 
-The decision files of all 70 splits used in the paper (Petrov ensemble) are in `decisions_petrov_all_splits.zip`, deposited with the plans (see the paper for the DOI). After unzipping, for example
+To run it on a set of splits of your own, give one folder per split. For example
 
-    python retirement_check.py main/*
-
-gives the north-east Ukraine 2022-24 row of the paper (15 splits).
+    python retirement_check.py splits/*
 
 ## Output (percent)
 
